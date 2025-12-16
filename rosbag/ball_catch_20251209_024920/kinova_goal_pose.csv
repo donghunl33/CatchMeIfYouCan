@@ -1,0 +1,2 @@
+timestamp_sec,timestamp_nanosec,frame_id,position_x,position_y,position_z,orientation_x,orientation_y,orientation_z,orientation_w,bag_timestamp_ns
+1765277361,641960492,base_link,0.576,-0.2931518380614655,0.75,0.0,0.0,0.0,1.0,1765277361642560606

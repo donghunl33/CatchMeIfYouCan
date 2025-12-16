@@ -1,0 +1,2 @@
+timestamp_ns,header_stamp_sec,header_stamp_nanosec,header_frame_id,pose_position_x,pose_position_y,pose_position_z,pose_orientation_x,pose_orientation_y,pose_orientation_z,pose_orientation_w
+1765279230475344718,1765279230,475096510,base_link,0.576,0.16329189935069563,0.2,0.0,0.0,0.0,1.0

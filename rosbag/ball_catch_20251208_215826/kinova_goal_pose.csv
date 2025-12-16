@@ -1,0 +1,2 @@
+timestamp_ns,timestamp_s,frame_id,pos_x,pos_y,pos_z,ori_x,ori_y,ori_z,ori_w
+1765259907955852421,1765259907.9558525,base_link,0.576,0.16429529105501706,0.75,0.0,0.0,0.0,1.0

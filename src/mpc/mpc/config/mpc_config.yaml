@@ -1,0 +1,56 @@
+control:
+  control_dt: 0.01    # [s] control loop period (100Hz)
+
+mpc:
+  a_max: 10.0         # [m/s^2] max accel in MPC (HIGH for fast catching)
+  dt_nominal: 0.01    # [s] MPC discretization step (fast updates)
+  N_max: 30
+  w_terminal: 300.0   # Higher terminal weight for accurate arrival
+  w_control: 0.05     # [lower = more aggressive control]
+  w_pos_base: 100.0   # [position weight] (HIGH for fast tracking)
+  w_vel_base: 2.0     # [velocity damping weight] (lower for faster motion)
+  min_T: 0.15         # [s] min time-to-go for MPC
+  max_T: 0.8          # [s] max time-to-go for MPC
+
+topics:
+  eef_pose: "/kinova/eef_pose"
+  eef_vel: "/kinova/eef/vel"
+  goal_pose: "/kinova/goal_pose"
+  joint_state: "/kinova/joint_states"
+  joint_cmd: "/kinova/joint_vel_cmd"
+  eef_twist_cmd: "/kinova/eef_twist_cmd"   # debug/logging only
+
+robot:
+  urdf_path: "./urdf/kinovaGen3.urdf"
+  
+  # Tool offset (set to [0,0,0] since goal_pose prediction already accounts for no gripper)
+  tool_offset: [0.0, 0.0, 0.0]
+
+  joint_names:
+    - "joint_1"
+    - "joint_2"
+    - "joint_3"
+    - "joint_4"
+    - "joint_5"
+    - "joint_6"
+    - "joint_7"
+
+  jacobian_damping_lambda: 1.0e-4  # lower = more responsive
+
+  v_max: 1.8       # [m/s] max EEF linear speed (VERY FAST)
+  pos_kp: 50.0     # [1/s] position tracking gain (VERY AGGRESSIVE)
+  ang_kp: 0.3      # orientation tracking gain (low to prioritize position)
+  ang_w_max: 0.5   # [rad/s] max EEF angular speed
+  # Joint velocity limits increased for faster motion
+  qdot_max: 1.57   # [rad/s] max joint velocity limit (~90 deg/s)
+  disable_orientation_control: false  # Set true to disable orientation completely (may drift)
+  fixed_orientation: true  # Set true to maintain fixed orientation (recommended)
+  fixed_orientation_tilt_deg: 45.0  # [deg] EEF tilt angle (0=horizontal, 45=tilted 45° upward)
+  goal_timeout: 0.5  # [s] if no new goal for this long, stop and wait (ball caught/missed)
+  fixed_eef_x: 0.576  # [m] Fix EEF X position (set to null to use goal X)
+
+
+debug:
+  enable: true
+  debug_every: 20
+  publish_cartesian_twist: false
