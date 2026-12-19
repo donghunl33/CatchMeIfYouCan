@@ -86,7 +86,6 @@ class CartesianCatchMPC:
             p_hit : desired ball hit position (3,)
             p_eef : current EEF position (3,)
             v_eef : current EEF velocity (3,)
-            p_ref : optional (unused)
 
         Returns:
             a_cmd : acceleration command (3,)
