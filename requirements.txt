@@ -31,6 +31,8 @@ pillow==11.0.0
 # -----------------------------
 drake==1.47.0                       # MIT Drake (MPC, kinematics, optimization)
 transforms3d==0.4.2                 # 3D transformations (quaternions, euler)
+osqp>=0.6.3                         # QP solver for the MPC (src/mpc/mpc/cartesian_mpc.py)
+pyyaml                              # MPC config
 
 # -----------------------------
 # Kinova Robot SDK
