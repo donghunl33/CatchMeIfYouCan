@@ -11,8 +11,8 @@ A **ROS2-based robotic system** that enables a **Kinova Gen3 robotic arm** to tr
 │     Perception      │────▶│     Prediction       │────▶│        MPC          │────▶│      Control        │
 │  (Ball Tracking)    │     │ (Ballistic Physics)  │     │ (Motion Planning)   │     │   (Robot Driver)    │
 └─────────────────────┘     └──────────────────────┘     └─────────────────────┘     └─────────────────────┘
-     RealSense D435            BallPredictor              Drake LQR/MPC             Kortex API
-     OpenCV + HSV              Catch Plane               Jacobian IK              Joint Velocities
+     RealSense D435            BallPredictor            Time-to-go MPC            Kortex API
+     OpenCV + HSV              Catch Plane            Task-priority IK          Joint Velocities
 ```
 
 ---
@@ -78,7 +78,7 @@ Predicts where and when the ball will cross a vertical "catch plane" using balli
 **Publications:**
 | Topic | Type | Description |
 |-------|------|-------------|
-| `/kinova/goal_pose` | `geometry_msgs/PoseStamped` | Target catch position + time (`header.stamp` = `t_hit`) |
+| `/kinova/goal_pose` | `geometry_msgs/PoseStamped` | Target catch position + time (`header.stamp` = `t_hit`; set by `prediction_node_11`) |
 
 **Parameters:**
 - `catch_plane_x` — X-coordinate of catch plane (default: 0.45 m)
@@ -90,25 +90,25 @@ Predicts where and when the ball will cross a vertical "catch plane" using balli
 
 **Location:** `src/mpc/`
 
-Computes optimal end-effector trajectories using time-varying LQR and converts them to joint velocities.
+Moves the end-effector to the predicted catch point by the predicted arrival time:
+a time-to-go Cartesian MPC plans the motion, and task-priority IK turns it into joint velocities.
 
 | Node | Description |
 |------|-------------|
-| `mpc_node` | Cartesian MPC controller with Jacobian-based IK |
+| `mpc_node` | Time-to-go Cartesian MPC + task-priority IK (joint-velocity output, 100 Hz) |
 
 **Features:**
-- **Cartesian MPC:** Time-varying LQR using Drake's `LinearQuadraticRegulator`
-- **Kinematics:** Drake MultibodyPlant for accurate Jacobian computation
-- **IK:** Damped least-squares inverse kinematics (J^T (JJ^T + λI)^(-1))
-- **Orientation Control:** Points end-effector toward catch target
-- **Safety:** Velocity saturation and singularity handling
+- **Time-to-go MPC:** finite-horizon QP (OSQP) on a Cartesian double-integrator model, re-solved every 10 ms; uses `t_hit` from the goal stamp; acceleration, velocity and workspace constraints
+- **Task-priority IK:** catch plane (x) → Y/Z position → orientation, damped least squares with Drake Jacobians at the tool tip
+- **Orientation:** holds the start orientation, uses only spare joint speed (so the wrist does not limit tool speed), tilts the pad up just before the catch
+- **Safety:** joint-speed scaling that keeps the Cartesian direction, goal timeout, stop after the catch
 
 **Subscriptions:**
 | Topic | Type | Description |
 |-------|------|-------------|
-| `/kinova/eef_pose` | `geometry_msgs/Pose` | Current end-effector pose |
-| `/kinova/eef/vel` | `geometry_msgs/Twist` | Current end-effector velocity |
-| `/kinova/goal_pose` | `geometry_msgs/PoseStamped` | Target catch position from prediction |
+| `/kinova/eef_pose` | `geometry_msgs/Pose` | Current tool-tip pose |
+| `/kinova/eef/vel` | `geometry_msgs/Twist` | Current tool-tip velocity |
+| `/kinova/goal_pose` | `geometry_msgs/PoseStamped` | Catch point; `header.stamp` = predicted arrival time |
 | `/kinova/joint_states` | `sensor_msgs/JointState` | Current joint positions |
 
 **Publications:**
@@ -117,15 +117,19 @@ Computes optimal end-effector trajectories using time-varying LQR and converts t
 | `/kinova/joint_vel_cmd` | `std_msgs/Float64MultiArray` | Joint velocity commands (rad/s) |
 | `/kinova/eef_twist_cmd` | `geometry_msgs/Twist` | (Debug) Cartesian twist command |
 
-**Configuration:** `src/mpc/mpc/config/mpc_config.yaml`
+**Configuration:** `src/mpc/mpc/config/mpc_config.yaml` (main parameters below; full list in [`src/mpc/README.md`](src/mpc/README.md))
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `control_dt` | Control loop period | 0.01 s |
-| `a_max` | Max Cartesian acceleration | 3.0 m/s² |
-| `v_max` | Max Cartesian velocity | 0.8 m/s |
-| `w_terminal` | Terminal cost weight | 200.0 |
-| `w_control` | Control effort weight | 1.0 |
+| `mpc.dt`, `mpc.horizon_N` | MPC step and horizon | 0.02 s, 30 (0.6 s) |
+| `mpc.a_max`, `mpc.v_max` | Per-axis acceleration / velocity limits | 8.0 m/s², 1.2 m/s |
+| `mpc.w_stage`, `mpc.w_terminal` | Position weight before / from the catch time | 20, 2000 |
+| `robot.fixed_eef_x` | Catch plane x | 0.576 m |
+| `robot.tool_offset` | Tool tip in `end_effector_link` frame | [0, 0, 0.12] m |
+| `robot.orientation_mode` | `headroom` (fast) or `strict` | `headroom` |
+
+**Simulation:** `sim/` runs the real `mpc_node.py` against 123 recorded throws without ROS (see [`sim/README.md`](sim/README.md)).
 
 ---
 
@@ -258,14 +262,14 @@ ros2 run control kinova_state_publisher
 # Terminal 2: Perception (ball tracking)
 ros2 run perception ball_tracker_node
 
-# Terminal 3: Prediction
-ros2 run prediction ball_prediction_node
+# Terminal 3: Prediction (node used in the demo)
+ros2 run prediction prediction_node_11
 
 # Terminal 4: MPC controller
 ros2 run mpc mpc_node
 
 # Terminal 5: Robot velocity controller
-ros2 run control kinova_mpc_controller
+ros2 run control mpc_controller
 ```
 
 ---
@@ -280,7 +284,8 @@ See `requirements.txt` for Python dependencies. Key packages:
 | `numpy`, `scipy` | Numerical computing |
 | `opencv-python` | Computer vision |
 | `pyrealsense2` | Intel RealSense SDK |
-| `drake` | Kinematics & MPC |
+| `drake` | Kinematics (Jacobian, FK) |
+| `osqp` | QP solver for the MPC |
 | `kortex-api` | Kinova robot control |
 | `transforms3d` | 3D transformations |
 
@@ -303,7 +308,7 @@ C106/
 │   │   ├── README.md        # ← Package documentation
 │   │   └── mpc/
 │   │       ├── mpc_node.py
-│   │       ├── cartesian_mpc.py
+│   │       ├── cartesian_mpc.py     # time-to-go MPC (QP)
 │   │       ├── config/mpc_config.yaml
 │   │       └── urdf/kinovaGen3.urdf
 │   └── control/             # Kinova robot interface
@@ -313,6 +318,8 @@ C106/
 │           ├── kinova_mpc_controller.py
 │           ├── kinova_controller_node.py
 │           └── kinova_helper.py
+├── sim/                     # Controller simulation (recorded throws, no ROS needed)
+│   └── README.md
 ├── data_collection/         # Vicon trajectory recording
 │   └── README.md            # ← Data collection docs
 ├── build/                   # colcon build artifacts
@@ -331,7 +338,8 @@ Each package has its own detailed README:
 |---------|--------|-------------|
 | **perception** | [`src/perception/README.md`](src/perception/README.md) | Ball detection, HSV tuning, ArUco calibration |
 | **prediction** | [`src/prediction/README.md`](src/prediction/README.md) | Ballistic physics, catch plane intersection |
-| **mpc** | [`src/mpc/README.md`](src/mpc/README.md) | LQR tuning, Jacobian IK, Drake integration |
+| **mpc** | [`src/mpc/README.md`](src/mpc/README.md) | Time-to-go MPC, task-priority IK, tuning |
+| **sim** | [`sim/README.md`](sim/README.md) | Controller simulation on recorded throws |
 | **control** | [`src/control/README.md`](src/control/README.md) | Kortex API, joint limits, safety |
 | **data_collection** | [`data_collection/README.md`](data_collection/README.md) | Vicon recording, trajectory visualization |
 
