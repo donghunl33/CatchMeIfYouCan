@@ -26,6 +26,7 @@ import argparse
 import copy
 import importlib
 import json
+import zlib
 import os
 import shutil
 import sys
@@ -271,7 +272,7 @@ def run_throw(NodeClass, robot, throw, args, record=False):
     node = NodeClass()
     oracle = None
     if args.goal_source == "oracle":
-        rng = np.random.default_rng(abs(hash(throw["name"])) % (2 ** 32))
+        rng = np.random.default_rng(zlib.crc32(throw["name"].encode()))
         noisy = np.array(throw["hit"]) + np.r_[0.0, rng.normal(0.0, args.oracle_noise, 2)]
         oracle = dict(hit=noisy.tolist(), t_hit=throw["t_hit"] + t_offset)
     pred = PredictionNode11(stamp_mode=args.stamp, oracle=oracle)

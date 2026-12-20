@@ -1,51 +1,77 @@
-# Controller simulation
+# Simulation
 
 Tests `src/mpc/mpc/mpc_node.py` **as is** (no ROS, no robot) against 123 throws recorded in
-`rosbag/`. Use it to compare controller versions and tune `mpc_config.yaml` before trying the robot.
+`rosbag/`. Two simulators share the same pieces:
 
-## What is simulated
+| | `catch_sim.py` (kinematic) | `mujoco_catch.py` (MuJoCo) |
+|---|---|---|
+| Purpose | fast sweeps / tuning | physics check + visualization |
+| Robot | Gen3 kinematics (Drake) | Gen3 meshes in MuJoCo, 12 cm tool mount, 15 cm Velcro pad |
+| Ball | ground-truth ballistic fit | 6 cm Velcro ball simulated by MuJoCo (gravity, contacts) |
+| Catch | miss distance < 7.5 cm at the catch plane | ball touches the pad front with its centre on the pad → sticks (Velcro = weld) |
+| Output | JSON, figure | JSON, mp4 video, interactive viewer |
+
+Shared:
 
 | Part | How |
 |---|---|
 | ROS | `rclpy_shim.py`: minimal stand-ins for rclpy and the message types; topics, timers and a simulated clock |
-| Ball | Recorded camera samples (`data/throws.json`). The ballistic fit of each throw is the ground truth |
-| Prediction | Logic of `prediction/ball_prediction_node_11.py` (demo node): fit the first 7 valid samples once, publish the goal at 30 Hz |
-| Robot | Gen3 kinematics (Drake, same URDF). Joint-speed commands as in `kinova_mpc_controller.py` + Kortex: per-joint clamp (90/100 deg/s), command latency (40 ms), joint acceleration limit (10 rad/s²) |
-| State | `/kinova/eef_pose` (tool tip, 0.12 m in front of `end_effector_link`, as Kortex reports it), `/kinova/eef/vel`, `/kinova/joint_states` at 100 Hz |
-| Score | At the true time the ball crosses x = 0.576 m: distance in the catch plane between the ball and the tool tip. Caught if < 7.5 cm (15 cm pad) |
+| Camera samples | the recorded measurements (`data/throws.json`) are replayed into the logic of `prediction/ball_prediction_node_11.py` (demo node): fit the first 7 valid samples once, publish the goal at 30 Hz |
+| Robot interface | joint-speed commands as in `kinova_mpc_controller.py` + Kortex: per-joint clamp (90/100 deg/s), command latency (40 ms), joint acceleration limit (10 rad/s²); state published at 100 Hz like `kinova_state_publisher.py` (tool tip pose, tool velocity, joint states) |
+| Environment | indoors: no wind, no air drag, no spin |
 
 Goal source:
-- `--goal-source node11` — the demo prediction (realistic, but its error dominates)
+- `--goal-source node11` — the demo prediction (realistic; its error dominates)
 - `--goal-source oracle` — same timing as node 11, but the goal is the true crossing point
   (optionally `--oracle-noise`). This isolates the controller.
 
-Latency, acceleration limit and pad radius are assumptions (the bags have no data from the final
-controller to calibrate them). Compare versions under the same settings rather than trusting
-absolute numbers; `--cmd-latency`, `--joint-acc`, `--catch-radius` change them.
+Latency, acceleration limit, ball mass and the Velcro rule are assumptions (the bags have no
+data from the final controller to calibrate them). Compare versions under the same settings
+rather than trusting absolute numbers; `--cmd-latency`, `--joint-acc` change them.
 
 ## Install
 
 ```bash
-pip install drake osqp transforms3d pyyaml numpy scipy matplotlib
+pip install mujoco drake osqp transforms3d pyyaml numpy scipy matplotlib opencv-python
+bash sim/get_menagerie.sh          # Kinova Gen3 meshes -> sim/mujoco_menagerie (or set MENAGERIE_DIR)
 ```
 
-## Run
+`ffmpeg` is needed for videos. On a machine without a display, render with `MUJOCO_GL=egl`.
+On macOS the interactive viewer must be started with `mjpython` instead of `python3`.
+
+## MuJoCo: watch and test
 
 ```bash
-# new controller (this repo), goal stamp carries t_hit
+# interactive viewer (needs a display): plays throws in 4x slow motion
+python3 sim/mujoco_catch.py --pkg src/mpc --index 95 --viewer --goal-source oracle
+python3 sim/mujoco_catch.py --pkg src/mpc --viewer                 # all throws, demo prediction
+
+# video of one throw
+python3 sim/mujoco_catch.py --pkg src/mpc --index 95 --goal-source oracle --video sim/videos/new_95.mp4
+
+# previous vs new, side by side (previous = a checkout of the previous commit)
+python3 sim/mujoco_catch.py --pkg src/mpc --compare-pkg /path/to/previous/src/mpc \
+    --index 95 --goal-source oracle --camera closeup --video sim/videos/compare_95.mp4
+
+# physics catch rate over all throws
+python3 sim/mujoco_catch.py --pkg src/mpc --batch --goal-source oracle --out sim/results/mj_new_oracle.json
+```
+
+Options: `--camera side|closeup|front|overview`, `--slowmo 4`, `--width/--height`,
+`--throw <recording name>`, `--set mpc.w_stage=40` (config override), `--stamp now` for nodes
+whose goal stamp is not `t_hit`.
+
+In the video/viewer: yellow = ball and its trail, green disc = goal sent by the prediction,
+light-blue plane = catch plane (x = 0.576 m), blue = catapult (placed at each throw's launch point).
+
+## Kinematic sim: sweeps
+
+```bash
 python3 sim/catch_sim.py --pkg src/mpc --goal-source oracle --only-predicted --out sim/results/new_oracle.json
-
-# previous controller (e.g. a checkout of the previous commit), goal stamp = now
 python3 sim/catch_sim.py --pkg /path/to/previous/src/mpc --stamp now --goal-source oracle --only-predicted --out sim/results/old_oracle.json
-
-# override config values without editing the yaml
 python3 sim/catch_sim.py --pkg src/mpc --goal-source oracle --set mpc.w_stage=200 --set robot.catch_tilt_deg=0
-
-# rebuild data/throws.json from the bags
-python3 sim/extract_throws.py rosbag sim/data/throws.json
-
-# figure from sim/results/{old,new}_*.json
-python3 sim/plot_results.py
+python3 sim/extract_throws.py rosbag sim/data/throws.json     # rebuild throws from the bags
+python3 sim/plot_results.py                                   # figure from sim/results
 ```
 
 ## Results (85 throws with a demo-prediction goal)
@@ -54,25 +80,31 @@ python3 sim/plot_results.py
 
 | Condition | Previous | New |
 |---|---|---|
-| Oracle goal | 49% | 72% |
-| Oracle goal + 3 cm noise | 47% | 69% |
-| Joint accel 5 rad/s² | 51% | 65% |
-| Joint accel 20 rad/s² | 49% | 74% |
-| Command latency 80 ms | 48% | 67% |
-| Demo prediction (node 11) | 14% | 19% |
+| Kinematic, oracle goal | 49% | 75% |
+| Kinematic, goal noise 3 cm | 47% | 67% |
+| Kinematic, joint accel 5 rad/s² | 51% | 65% |
+| Kinematic, joint accel 20 rad/s² | 49% | 76% |
+| Kinematic, command latency 80 ms | 48% | 67% |
+| Kinematic, demo prediction | 14% | 20% |
+| **MuJoCo, oracle goal** | **49%** | **71%** |
+| MuJoCo, goal noise 3 cm | 48% | 66% |
+| MuJoCo, demo prediction | 15% | 20% |
 
-Ablation (oracle goal):
+Ablation (kinematic, oracle goal):
 
 | Velocity law \ IK | strict orientation | headroom orientation |
 |---|---|---|
-| constant speed (previous) | 49% | 52% (pad tilts ~32°) |
-| time-to-go MPC (new) | 49% | 72% (pad tilts ~16°) |
+| constant speed (previous) | 49% | 44% |
+| time-to-go MPC (new) | 48% | 75% |
 
 Both changes are needed: holding the orientation strictly limits the tool to ~0.4–0.57 m/s
 (wrist joints saturate), and the constant-speed law cannot use the extra speed without
 overshooting.
 
-Compute time of `control_loop` in this sim: median 0.8 ms, p99 3.7 ms (budget 10 ms).
+With the demo prediction the controller is no longer the bottleneck: the predicted point is
+off by ~18 cm (median) from where the ball actually crosses.
 
-Pad tilt at the catch (angle between pad normal and +x) is reported as `pad_angle`; median
-16° with the 15° catch tilt.
+Compute time of `control_loop`: median 0.8 ms, p99 3.7 ms (budget 10 ms).
+
+Videos in `videos/`: `compare_95_side.mp4`, `compare_95_closeup.mp4` (oracle goal),
+`compare_36_node11_closeup.mp4` (demo prediction). Left = previous, right = new.
