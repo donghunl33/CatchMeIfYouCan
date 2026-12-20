@@ -7,8 +7,8 @@ D = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")
 C_OLD, C_NEW, INK, INK2, GRID = "#257de0", "#f47230", "#1f1f1f", "#6b6b6b", "#e6e6e6"
 plt.rcParams.update({"font.size": 10, "axes.edgecolor": INK2, "axes.labelcolor": INK, "xtick.color": INK2,
                      "ytick.color": INK2, "axes.spines.top": False, "axes.spines.right": False})
-conds = [("oracle", "Oracle goal\n(base)"), ("oracle_noise3cm", "Goal noise\n3 cm"), ("oracle_acc5", "Joint accel\n5 rad/s²"),
-         ("oracle_acc20", "Joint accel\n20 rad/s²"), ("oracle_lat80ms", "Cmd latency\n80 ms"), ("node11", "Demo\nprediction"),
+conds = [("oracle", "Oracle goal\n(base)"), ("oracle_noise3cm", "Goal noise\n3 cm"), ("oracle_acc1", "Joints 1-4 accel\n1.0 rad/s²"),
+         ("oracle_lat80ms", "Cmd latency\n80 ms"), ("node11", "Demo\nprediction"),
          ("mj:oracle", "MuJoCo physics\noracle goal"), ("mj:oracle_noise3cm", "MuJoCo physics\nnoise 3 cm"),
          ("mj:node11", "MuJoCo physics\ndemo prediction")]
 conds = [c for c in conds if os.path.exists(f"{D}/{'mj_old_' + c[0][3:] if c[0].startswith('mj:') else 'old_' + c[0]}.json")]

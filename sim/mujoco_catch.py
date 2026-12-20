@@ -53,9 +53,10 @@ LAUNCH_X = 2.95                   # catapult release, robot frame x [m]
 class MujocoKortexRobot:
     """Gen3 in MuJoCo, driven like Kortex joint-speed servoing (see catch_sim.py)."""
 
-    def __init__(self, m, d, cmd_latency=0.04, joint_acc=10.0, state_delay=0.005):
+    def __init__(self, m, d, cmd_latency=0.04, joint_acc=(5.2,) * 4 + (10.0,) * 3, state_delay=0.005):
         self.m, self.d = m, d
-        self.cmd_latency, self.joint_acc, self.state_delay = cmd_latency, joint_acc, state_delay
+        self.cmd_latency, self.state_delay = cmd_latency, state_delay
+        self.joint_acc = np.asarray(joint_acc, float)
         self.qadr = np.array([m.jnt_qposadr[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, f"joint_{i}")] for i in range(1, 8)])
         self.dadr = np.array([m.jnt_dofadr[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, f"joint_{i}")] for i in range(1, 8)])
         jids = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, f"joint_{i}") for i in range(1, 8)]
@@ -135,7 +136,8 @@ class Episode:
     def __init__(self, NodeClass, m, throw, args):
         self.m, self.args, self.throw = m, args, throw
         self.d = mujoco.MjData(m)
-        self.robot = MujocoKortexRobot(m, self.d, args.cmd_latency, args.joint_acc)
+        joint_acc = [args.joint_acc_large] * 4 + [args.joint_acc_small] * 3
+        self.robot = MujocoKortexRobot(m, self.d, args.cmd_latency, joint_acc)
         self.ball_jnt = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "ball_joint")
         self.ball_q = m.jnt_qposadr[self.ball_jnt]
         self.ball_v = m.jnt_dofadr[self.ball_jnt]
@@ -388,7 +390,8 @@ def main():
     ap.add_argument("--goal-source", choices=["node11", "oracle"], default="node11")
     ap.add_argument("--oracle-noise", type=float, default=0.0)
     ap.add_argument("--cmd-latency", type=float, default=0.04)
-    ap.add_argument("--joint-acc", type=float, default=10.0)
+    ap.add_argument("--joint-acc-large", type=float, default=5.2, help="[rad/s^2] joints 1-4")
+    ap.add_argument("--joint-acc-small", type=float, default=10.0, help="[rad/s^2] joints 5-7")
     ap.add_argument("--perception-latency", type=float, default=0.02)
     ap.add_argument("--menagerie", default=None, help="path to mujoco_menagerie (or set MENAGERIE_DIR)")
     ap.add_argument("--set", action="append", default=[], help="config override, e.g. --set mpc.w_stage=40")

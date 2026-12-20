@@ -47,8 +47,8 @@ BYPASS_SERVOING           = 4
 
 # ───────────── Safety limits & helpers ─────────────
 # INCREASED for faster motion (Kinova Gen3 hardware max: ~100 deg/s base, ~130 deg/s wrist)
-MAX_SPEED_LARGE_DEG = 90.0   # joints 1-4  (was 70, URDF limit ~100 deg/s)
-MAX_SPEED_SMALL_DEG = 100.0  # joints 5-7  (was 60, URDF limit ~130 deg/s)
+MAX_SPEED_LARGE_DEG = 75.0    # joints 1-4 (Gen3 spec 79.64 deg/s, kept with margin)
+MAX_SPEED_SMALL_DEG = 65.0    # joints 5-7 (Gen3 spec 69.91 deg/s, kept with margin)
 DEG2RAD             = math.pi / 180.0      # ← ADD
 
 

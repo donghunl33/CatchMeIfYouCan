@@ -35,8 +35,8 @@ ros2 run mpc mpc_node
    The MPC's initial state uses the last command blended with the measured velocity
    (`v0_cmd_blend`) and a look-ahead of `latency_comp`, because the robot follows commands
    with a delay.
-4. **Orientation.** Hold the start (home) orientation; tilt the pad up by `catch_tilt_deg`
-   when `T < tilt_start_T`.
+4. **Orientation.** Hold the start (home) orientation; from `T = tilt_start_T` the pad tilts
+   up gradually, reaching `catch_tilt_deg` at the catch.
 5. **Task-priority IK** (damped least squares, recursive null-space projection; Jacobian from
    Drake at the tool tip, `tool_offset`):
    1. stay on the catch plane `x = fixed_eef_x`
@@ -45,7 +45,8 @@ ros2 run mpc mpc_node
       Holding the orientation strictly makes the wrist (joints 5–6) the bottleneck: at the home
       pose the tool can then move only ~0.4–0.57 m/s instead of ~1.5–2.3 m/s. If the orientation
       error grows above `orientation_max_err_deg`, orientation is enforced strictly again.
-6. **Joint limits.** If a joint exceeds its speed limit (90/100 deg/s), all joints are scaled
+6. **Joint limits.** Commands are kept within 75 / 65 °/s (joints 1-4 / 5-7; Gen3 spec 79.64 /
+   69.91 °/s, same values as `control/kinova_helper.py`). If a joint exceeds its limit, all joints are scaled
    together so the Cartesian direction is kept.
 7. **Stop.** `hold_after_hit` seconds after `t_hit`, or if no goal arrives for `goal_timeout`,
    a zero command is sent and the node waits for the next ball.
@@ -74,22 +75,26 @@ ros2 run mpc mpc_node
 | `robot.ang_kp`, `robot.ang_w_max` | 2.0, 1.0 rad/s | Orientation gain and limit |
 | `robot.v_max` | 1.5 m/s | Final clamp on the commanded tool speed |
 | `robot.goal_timeout`, `mpc.hold_after_hit` | 0.5 s, 0.3 s | Stop conditions |
+| `robot.joint_accel_mode` | `none` | Extra joint acceleration limit in the node: `none` (robot enforces its own), `per_joint`, `uniform` (slows the arm down, not recommended) |
+| `robot.qddot_limits` | [5.2×4, 10×3] rad/s² | Joint acceleration limits used by `joint_accel_mode` |
 
 ## Simulation
 
 The node can be tested without ROS or the robot: `sim/` replays 123 recorded throws through the
-real `mpc_node.py` with a Kortex-like joint-speed robot model. See [`sim/README.md`](../../sim/README.md).
+real `mpc_node.py`, in a fast kinematic simulator and in a MuJoCo scene of the setup (Velcro pad
+and ball, video and interactive viewer). See [`sim/README.md`](../../sim/README.md).
 
 Simulated result (85 throws where the demo prediction produces a goal; goal = true crossing
-point, so only the controller is compared; 7.5 cm pad radius):
+point, so only the controller is compared):
 
-| Version | Catch rate | Median miss |
-|---|---|---|
-| Previous (constant-speed law + strict orientation) | 49% | 8.3 cm |
-| This version | 72% | 2.8 cm |
+| Version | Kinematic (miss < 7.5 cm) | MuJoCo (ball sticks) | Median miss |
+|---|---|---|---|
+| Previous (constant-speed law + strict orientation) | 49% | 51% | 8.3 cm |
+| This version | 64% | 64% | 4.0 cm |
 
-With the demo's own prediction the rates are 14% → 19%: prediction error (median ~18 cm)
-dominates there.
+Robot limits in the simulation follow the Gen3 spec (joint speed 79.64 / 69.91 °/s, joint
+acceleration 5.2 / 10 rad/s²). With the demo's own prediction the rates are 14–15% → 18–19%:
+prediction error (median ~18 cm) dominates there.
 
 ## Dependencies
 

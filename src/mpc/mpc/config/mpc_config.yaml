@@ -50,7 +50,9 @@ robot:
   v_max: 1.5       # [m/s] final clamp on the EEF linear speed command
   ang_kp: 2.0      # orientation tracking gain
   ang_w_max: 1.0   # [rad/s] max EEF angular speed
-  qdot_max: 1.57   # [rad/s] max joint velocity limit (~90 deg/s)
+  qdot_max: 1.57   # (unused) joint speed limits are in mpc_node.py: 75 / 65 deg/s, = kinova_helper.py
+  joint_accel_mode: none   # none | per_joint | uniform (uniform stalls the arm; robot enforces its own limits)
+  qddot_limits: [5.2, 5.2, 5.2, 5.2, 10.0, 10.0, 10.0]   # [rad/s^2] Gen3 hard limits (used if joint_accel_mode != none)
   disable_orientation_control: false
   fixed_orientation: true    # hold the start orientation (+ catch tilt below)
   catch_tilt_deg: 15.0       # [deg] pad tilt reached at the catch, ramped in from tilt_start_T (0 = off)

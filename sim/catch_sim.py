@@ -53,7 +53,7 @@ HOME_Q = np.array([0.0, 0.2619, 3.1416, 4.0142, 0.0, 0.9599, 1.5708])  # Kinova 
 TRUE_TOOL_OFFSET = np.array([0.0015, -0.0049, 0.1193])
 JOINT_NAMES = [f"joint_{i}" for i in range(1, 8)]
 DEG = np.pi / 180.0
-BRIDGE_LIMITS = np.array([90, 90, 90, 90, 100, 100, 100]) * DEG  # kinova_helper.py clamp
+BRIDGE_LIMITS = np.array([75, 75, 75, 75, 65, 65, 65]) * DEG  # kinova_helper.py clamp
 G = 9.81
 
 
@@ -111,7 +111,7 @@ def quat_xyzw_from_R(R):
 class KortexJointSpeedRobot:
     """Kinematic Gen3 driven by joint-speed commands, Kortex high-level style."""
 
-    def __init__(self, urdf, cmd_latency=0.04, joint_acc=10.0, state_delay=0.005):
+    def __init__(self, urdf, cmd_latency=0.04, joint_acc=(5.2,) * 4 + (10.0,) * 3, state_delay=0.005):
         self.plant = MultibodyPlant(0.0)
         mi = Parser(self.plant).AddModels(urdf)[0]
         self.plant.WeldFrames(self.plant.world_frame(), self.plant.GetFrameByName("base_link", mi))
@@ -121,7 +121,7 @@ class KortexJointSpeedRobot:
         self.eef = self.plant.GetFrameByName("end_effector_link")
         self.W = self.plant.world_frame()
         self.cmd_latency = cmd_latency
-        self.joint_acc = joint_acc
+        self.joint_acc = np.asarray(joint_acc, float)   # per joint [rad/s^2]
         self.state_delay = state_delay
         self.reset()
 
@@ -345,7 +345,8 @@ def main():
     ap.add_argument("--stamp", choices=["t_hit", "now"], default="t_hit",
                     help="goal header.stamp: predicted arrival time (patched node_11) or now (original)")
     ap.add_argument("--cmd-latency", type=float, default=0.04, help="[s] joint-speed command latency")
-    ap.add_argument("--joint-acc", type=float, default=10.0, help="[rad/s^2] per-joint acceleration limit")
+    ap.add_argument("--joint-acc-large", type=float, default=5.2, help="[rad/s^2] joints 1-4")
+    ap.add_argument("--joint-acc-small", type=float, default=10.0, help="[rad/s^2] joints 5-7")
     ap.add_argument("--perception-latency", type=float, default=0.02, help="[s] camera-to-prediction delay")
     ap.add_argument("--catch-radius", type=float, default=0.075, help="[m] pad radius for a catch")
     ap.add_argument("--goal-source", choices=["node11", "oracle"], default="node11",
@@ -373,7 +374,8 @@ def main():
 
     tmp, urdf = prepare_package(os.path.abspath(args.pkg), overrides)
     NodeClass = load_node_class(tmp)
-    robot = KortexJointSpeedRobot(urdf, cmd_latency=args.cmd_latency, joint_acc=args.joint_acc)
+    joint_acc = [args.joint_acc_large] * 4 + [args.joint_acc_small] * 3
+    robot = KortexJointSpeedRobot(urdf, cmd_latency=args.cmd_latency, joint_acc=joint_acc)
 
     throws = json.load(open(args.throws))["throws"]
     if args.only_reachable:
@@ -396,7 +398,7 @@ def main():
                    sat_frac_mean=float(np.mean([r["sat_frac"] for r in results])),
                    pad_angle_median=float(np.median([r["pad_angle"] for r in results])),
                    pad_angle_p90=float(np.percentile([r["pad_angle"] for r in results], 90)),
-                   params=dict(cmd_latency=args.cmd_latency, joint_acc=args.joint_acc,
+                   params=dict(cmd_latency=args.cmd_latency, joint_acc=joint_acc,
                                perception_latency=args.perception_latency,
                                catch_radius=args.catch_radius, overrides=overrides))
     print(json.dumps(summary, indent=1))

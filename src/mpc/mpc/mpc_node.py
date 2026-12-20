@@ -136,15 +136,10 @@ class MPCCatchNode(Node):
         # Per-joint velocity limits - INCREASED for faster motion
         # Kinova Gen3 hardware max: ~100 deg/s for base joints, ~130 deg/s for wrist
         DEG2RAD = np.pi / 180.0
-        self.qdot_limits = np.array([
-            90.0 * DEG2RAD,  # joint 1: 1.57 rad/s (was 70)
-            90.0 * DEG2RAD,  # joint 2: 1.57 rad/s (was 70)
-            90.0 * DEG2RAD,  # joint 3: 1.57 rad/s (was 70)
-            90.0 * DEG2RAD,  # joint 4: 1.57 rad/s (was 70)
-            100.0 * DEG2RAD, # joint 5: 1.75 rad/s (was 60)
-            100.0 * DEG2RAD, # joint 6: 1.75 rad/s (was 60)
-            100.0 * DEG2RAD, # joint 7: 1.75 rad/s (was 60)
-        ])
+        self.qdot_limits = np.array([75.0]*4 + [65.0]*3) * DEG2RAD   # = kinova_helper.py (Gen3 spec 79.64 / 69.91 deg/s)
+        self.qddot_limits = np.asarray(cfg_robot.get("qddot_limits", [5.2]*4 + [10.0]*3), float)  # [rad/s^2] Gen3 hard limits
+        self.qdot_prev = np.zeros(7)
+        self.joint_accel_mode = str(cfg_robot.get("joint_accel_mode", "none"))
         self.disable_orientation_control = bool(cfg_robot.get("disable_orientation_control", False))
         # "headroom": orientation uses only the joint speed left after positioning (fast)
         # "strict":   orientation is a full IK task (old behaviour, wrist-limited)
@@ -778,6 +773,7 @@ class MPCCatchNode(Node):
     # ==================== Helpers ====================
 
     def _publish_stop(self):
+        self.qdot_prev = np.zeros(7)
         if self.q is not None:
             zero_msg = Float64MultiArray()
             zero_msg.data = [0.0] * len(self.joint_names)
@@ -786,6 +782,7 @@ class MPCCatchNode(Node):
             self.pub_eef_cmd.publish(Twist())
 
     def _reset_goal(self):
+        self.qdot_prev = np.zeros(7)
         self.goal_active = False
         self.have_goal = False
         self.p_hit = np.zeros(3)
@@ -890,6 +887,20 @@ class MPCCatchNode(Node):
                 # Scale all joints uniformly to preserve Cartesian direction
                 qdot_cmd = qdot_cmd / max_ratio
                 self._last_qdot_scale *= 1.0 / max_ratio
+
+            # --- 5b) Joint acceleration limits (Gen3 hard limits), optional ---
+            if self.joint_accel_mode != "none":
+                prev = self.qdot_prev[:len(qdot_cmd)]
+                step = self.qddot_limits[:len(qdot_cmd)] * self.control_dt
+                dq = qdot_cmd - prev
+                if self.joint_accel_mode == "per_joint":
+                    qdot_cmd = prev + np.clip(dq, -step, step)
+                else:  # "uniform"
+                    r = np.max(np.abs(dq) / step)
+                    if r > 1.0:
+                        qdot_cmd = prev + dq / r
+                        self._last_qdot_scale *= 1.0 / r
+            self.qdot_prev = qdot_cmd.copy()
 
         # Debug print with predicted EEF pose
         if self.debug:
