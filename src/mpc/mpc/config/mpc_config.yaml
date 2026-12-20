@@ -1,16 +1,24 @@
 control:
-  control_dt: 0.01    # [s] control loop period (100Hz)
+  control_dt: 0.01    # [s] control loop period (100 Hz)
 
 mpc:
-  a_max: 10.0         # [m/s^2] max accel in MPC (HIGH for fast catching)
-  dt_nominal: 0.01    # [s] MPC discretization step (fast updates)
-  N_max: 30
-  w_terminal: 300.0   # Higher terminal weight for accurate arrival
-  w_control: 0.05     # [lower = more aggressive control]
-  w_pos_base: 100.0   # [position weight] (HIGH for fast tracking)
-  w_vel_base: 2.0     # [velocity damping weight] (lower for faster motion)
-  min_T: 0.15         # [s] min time-to-go for MPC
-  max_T: 0.8          # [s] max time-to-go for MPC
+  # Time-to-go MPC (see cartesian_mpc.py). Re-solved every control tick.
+  dt: 0.02            # [s] MPC discretization step
+  horizon_N: 30       # steps -> 0.6 s horizon (covers the ball flight)
+  a_max: 8.0          # [m/s^2] per-axis acceleration limit
+  v_max: 1.2          # [m/s]   per-axis velocity limit
+  w_stage: 20.0       # position weight before the catch time (move early)
+  w_terminal: 2000.0  # position weight from the catch time on (be on the goal)
+  w_vel_terminal: 20.0  # velocity weight from the catch time on (arrive slow)
+  w_control: 0.02     # acceleration effort weight
+  w_jerk: 0.002       # acceleration-change weight (smoothness)
+  workspace_min: [0.3, -0.6, 0.12]   # [m] EEF position bounds used by the MPC (x, y, z)
+  workspace_max: [0.9, 0.6, 1.0]
+  default_T: 0.45     # [s] assumed time-to-go if the goal stamp carries no t_hit
+  max_T: 1.5          # [s] stamps further in the future are ignored
+  hold_after_hit: 0.3 # [s] keep holding the goal after t_hit, then stop
+  v0_cmd_blend: 0.7   # MPC initial velocity: 1 = last command, 0 = measured velocity
+  latency_comp: 0.03  # [s] command latency compensation (look-ahead for the initial state)
 
 topics:
   eef_pose: "/kinova/eef_pose"
@@ -22,9 +30,11 @@ topics:
 
 robot:
   urdf_path: "./urdf/kinovaGen3.urdf"
-  
-  # Tool offset (set to [0,0,0] since goal_pose prediction already accounts for no gripper)
-  tool_offset: [0.0, 0.0, 0.0]
+
+  # Tool tip in the URDF end_effector_link frame. Kortex reports /kinova/eef_pose at the
+  # configured tool tip, about 0.12 m in front of end_effector_link (measured from the
+  # recorded home pose: Kortex x=0.576 vs URDF FK x=0.457).
+  tool_offset: [0.0, 0.0, 0.12]
 
   joint_names:
     - "joint_1"
@@ -35,19 +45,18 @@ robot:
     - "joint_6"
     - "joint_7"
 
-  jacobian_damping_lambda: 1.0e-4  # lower = more responsive
+  jacobian_damping_lambda: 1.0e-4  # damped least-squares IK
 
-  v_max: 1.8       # [m/s] max EEF linear speed (VERY FAST)
-  pos_kp: 50.0     # [1/s] position tracking gain (VERY AGGRESSIVE)
-  ang_kp: 0.3      # orientation tracking gain (low to prioritize position)
-  ang_w_max: 0.5   # [rad/s] max EEF angular speed
-  # Joint velocity limits increased for faster motion
+  v_max: 1.5       # [m/s] final clamp on the EEF linear speed command
+  ang_kp: 2.0      # orientation tracking gain
+  ang_w_max: 1.0   # [rad/s] max EEF angular speed
   qdot_max: 1.57   # [rad/s] max joint velocity limit (~90 deg/s)
-  disable_orientation_control: false  # Set true to disable orientation completely (may drift)
-  fixed_orientation: true  # Set true to maintain fixed orientation (recommended)
-  fixed_orientation_tilt_deg: 45.0  # [deg] EEF tilt angle (0=horizontal, 45=tilted 45° upward)
+  disable_orientation_control: false
+  fixed_orientation: true    # hold the start orientation (+ catch tilt below)
+  catch_tilt_deg: 15.0       # [deg] tilt the pad up just before the catch (0 = off)
+  tilt_start_T: 0.3          # [s] start tilting when time-to-go is below this
   goal_timeout: 0.5  # [s] if no new goal for this long, stop and wait (ball caught/missed)
-  fixed_eef_x: 0.576  # [m] Fix EEF X position (set to null to use goal X)
+  fixed_eef_x: 0.576 # [m] catch plane (primary IK task). null -> MPC also plans X
 
 
 debug:
