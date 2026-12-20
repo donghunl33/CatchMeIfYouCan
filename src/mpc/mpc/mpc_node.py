@@ -542,19 +542,21 @@ class MPCCatchNode(Node):
 
     def compute_catch_orientation(self, T_go: float) -> np.ndarray:
         """
-        Start (home) orientation, with the pad normal (EEF z-axis) tilted UP by
-        catch_tilt_deg once time-to-go < tilt_start_T. Returns [x, y, z, w].
+        Start (home) orientation, with the pad normal (EEF z-axis) tilted UP, ramping
+        from 0 at time-to-go = tilt_start_T to catch_tilt_deg at the catch. Returns [x, y, z, w].
         """
         q0 = self.q_home if self.q_home is not None else self.q_eef
         if self.catch_tilt_deg == 0.0 or T_go is None or T_go > self.tilt_start_T:
             return q0.copy()
+        # ramp the tilt in over tilt_start_T (no step change of the target)
+        frac = float(np.clip(1.0 - T_go / max(self.tilt_start_T, 1e-3), 0.0, 1.0))
         q0_wxyz = np.array([q0[3], q0[0], q0[1], q0[2]])
         n0 = tq.quat2mat(q0_wxyz)[:, 2]          # pad normal
         axis = np.cross(n0, np.array([0.0, 0.0, 1.0]))
         if np.linalg.norm(axis) < 1e-6:
             return q0.copy()
         axis /= np.linalg.norm(axis)
-        q_tilt = tq.axangle2quat(axis, np.radians(self.catch_tilt_deg))
+        q_tilt = tq.axangle2quat(axis, np.radians(self.catch_tilt_deg * frac))
         q_wxyz = tq.qmult(q_tilt, q0_wxyz)       # rotate about a world axis
         return np.array([q_wxyz[1], q_wxyz[2], q_wxyz[3], q_wxyz[0]])
 

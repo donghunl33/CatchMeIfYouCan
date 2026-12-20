@@ -53,7 +53,7 @@ robot:
   qdot_max: 1.57   # [rad/s] max joint velocity limit (~90 deg/s)
   disable_orientation_control: false
   fixed_orientation: true    # hold the start orientation (+ catch tilt below)
-  catch_tilt_deg: 15.0       # [deg] tilt the pad up just before the catch (0 = off)
+  catch_tilt_deg: 15.0       # [deg] pad tilt reached at the catch, ramped in from tilt_start_T (0 = off)
   tilt_start_T: 0.3          # [s] start tilting when time-to-go is below this
   goal_timeout: 0.5  # [s] if no new goal for this long, stop and wait (ball caught/missed)
   fixed_eef_x: 0.576 # [m] catch plane (primary IK task). null -> MPC also plans X

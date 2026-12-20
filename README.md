@@ -129,7 +129,7 @@ a time-to-go Cartesian MPC plans the motion, and task-priority IK turns it into 
 | `robot.tool_offset` | Tool tip in `end_effector_link` frame | [0, 0, 0.12] m |
 | `robot.orientation_mode` | `headroom` (fast) or `strict` | `headroom` |
 
-**Simulation:** `sim/` runs the real `mpc_node.py` against 123 recorded throws without ROS (see [`sim/README.md`](sim/README.md)).
+**Simulation:** `sim/` runs the real `mpc_node.py` against 123 recorded throws without ROS, in a kinematic simulator and in a MuJoCo scene with video / interactive viewer (see [`sim/README.md`](sim/README.md)).
 
 ---
 
@@ -318,7 +318,7 @@ C106/
 │           ├── kinova_mpc_controller.py
 │           ├── kinova_controller_node.py
 │           └── kinova_helper.py
-├── sim/                     # Controller simulation (recorded throws, no ROS needed)
+├── sim/                     # Controller simulation: kinematic + MuJoCo (recorded throws, no ROS)
 │   └── README.md
 ├── data_collection/         # Vicon trajectory recording
 │   └── README.md            # ← Data collection docs
@@ -339,7 +339,7 @@ Each package has its own detailed README:
 | **perception** | [`src/perception/README.md`](src/perception/README.md) | Ball detection, HSV tuning, ArUco calibration |
 | **prediction** | [`src/prediction/README.md`](src/prediction/README.md) | Ballistic physics, catch plane intersection |
 | **mpc** | [`src/mpc/README.md`](src/mpc/README.md) | Time-to-go MPC, task-priority IK, tuning |
-| **sim** | [`sim/README.md`](sim/README.md) | Controller simulation on recorded throws |
+| **sim** | [`sim/README.md`](sim/README.md) | Kinematic + MuJoCo simulation on recorded throws, videos, viewer |
 | **control** | [`src/control/README.md`](src/control/README.md) | Kortex API, joint limits, safety |
 | **data_collection** | [`data_collection/README.md`](data_collection/README.md) | Vicon recording, trajectory visualization |
 
