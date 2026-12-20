@@ -23,11 +23,13 @@ setup(
         'setuptools',
         'numpy',
         'scipy',
+        'osqp',
+        'pyyaml',
     ],
     zip_safe=True,
     maintainer='iconlab',
     maintainer_email='dayiethan@gmail.com',
-    description='Kinova controller nodes for goal pose following and home return.',
+    description='Time-to-go Cartesian MPC and task-priority IK for Kinova Gen3 ball catching.',
     license='BSD-3-Clause',
     entry_points={
         'console_scripts': [
