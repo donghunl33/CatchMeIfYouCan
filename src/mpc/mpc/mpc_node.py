@@ -3,7 +3,16 @@
 """
 MPC-based Cartesian catch controller for Kinova Gen3 (joint-velocity version).
 
-- Ball prediction: /kinova/goal_pose (PoseStamped, p_hit + t_hit)
+Pipeline (every control_dt):
+  1. Time-to-go T = t_hit - now   (t_hit from goal header.stamp, see cb_goal_pose)
+  2. Time-to-go MPC (cartesian_mpc.py) plans accelerations over the horizon under
+     accel / velocity / workspace limits and returns a velocity plan.
+  3. Commanded EEF linear velocity = planned velocity one MPC step ahead.
+  4. Orientation: hold the start orientation; tilt the pad upward shortly before the catch.
+  5. Task-priority IK: keep the catch plane (x) as primary task, Y/Z + orientation
+     in its null space. Jacobian is evaluated at the tool tip (tool_offset).
+
+- Ball prediction: /kinova/goal_pose (PoseStamped, p_hit; header.stamp = t_hit)
 - Current EEF state: /kinova/eef_pose, /kinova/eef/vel
 - Current joint state: joint_state_topic (JointState)
 
@@ -82,16 +91,25 @@ class MPCCatchNode(Node):
         # Control
         self.control_dt = float(cfg_control.get("control_dt", 0.01))
 
-        # MPC parameters (tuned for fast ball catching)
-        a_max = float(cfg_mpc.get("a_max", 5.0))
-        dt_nominal = float(cfg_mpc.get("dt_nominal", 0.02))
-        N_max = int(cfg_mpc.get("N_max", 40))
-        w_terminal = float(cfg_mpc.get("w_terminal", 200.0))
-        w_control = float(cfg_mpc.get("w_control", 0.1))
-        w_pos_base = float(cfg_mpc.get("w_pos_base", 50.0))
-        w_vel_base = float(cfg_mpc.get("w_vel_base", 5.0))
-        min_T = float(cfg_mpc.get("min_T", 0.25))
-        max_T = float(cfg_mpc.get("max_T", 1.0))
+        # MPC parameters
+        mpc_dt = float(cfg_mpc.get("dt", 0.02))
+        horizon_N = int(cfg_mpc.get("horizon_N", 30))
+        a_max = float(cfg_mpc.get("a_max", 8.0))
+        mpc_v_max = float(cfg_mpc.get("v_max", 1.2))
+        w_stage = float(cfg_mpc.get("w_stage", 20.0))
+        w_terminal = float(cfg_mpc.get("w_terminal", 2000.0))
+        w_vel_terminal = float(cfg_mpc.get("w_vel_terminal", 20.0))
+        w_control = float(cfg_mpc.get("w_control", 0.02))
+        w_jerk = float(cfg_mpc.get("w_jerk", 0.002))
+        ws_min = cfg_mpc.get("workspace_min", None)   # [x, y, z] or null
+        ws_max = cfg_mpc.get("workspace_max", None)
+        # Time-to-go handling
+        self.default_T = float(cfg_mpc.get("default_T", 0.45))   # used if goal has no t_hit
+        self.max_T = float(cfg_mpc.get("max_T", 1.5))             # ignore t_hit further away
+        self.hold_after_hit = float(cfg_mpc.get("hold_after_hit", 0.3))
+        # State used as the MPC initial condition
+        self.v0_cmd_blend = float(cfg_mpc.get("v0_cmd_blend", 0.7))  # 1 = last command, 0 = measured
+        self.latency_comp = float(cfg_mpc.get("latency_comp", 0.03)) # [s] look-ahead for p0
 
         # Topics
         self.topic_eef_pose = cfg_topics.get("eef_pose", "/kinova/eef_pose")
@@ -111,8 +129,7 @@ class MPCCatchNode(Node):
         self.joint_names = list(cfg_robot.get("joint_names", []))
         self.lam = float(cfg_robot.get("jacobian_damping_lambda", 1e-4))
         self.ik_joint_weight = float(cfg_robot.get("ik_joint_weight", 0.5))
-        self.v_max = float(cfg_robot.get("v_max", 1.5))
-        self.pos_kp = float(cfg_robot.get("pos_kp", 5.0))  # Position tracking gain
+        self.v_max = float(cfg_robot.get("v_max", 1.5))   # final |v| clamp after MPC
         self.ang_kp = float(cfg_robot.get("ang_kp", 0.5))
         self.ang_w_max = float(cfg_robot.get("ang_w_max", 0.5))
         self.qdot_max = float(cfg_robot.get("qdot_max", 1.57))  # Max joint velocity [rad/s] (~90 deg/s)
@@ -129,24 +146,28 @@ class MPCCatchNode(Node):
             100.0 * DEG2RAD, # joint 7: 1.75 rad/s (was 60)
         ])
         self.disable_orientation_control = bool(cfg_robot.get("disable_orientation_control", False))
-        self.fixed_orientation = bool(cfg_robot.get("fixed_orientation", True))  # Maintain fixed orientation
+        # "headroom": orientation uses only the joint speed left after positioning (fast)
+        # "strict":   orientation is a full IK task (old behaviour, wrist-limited)
+        self.orientation_mode = str(cfg_robot.get("orientation_mode", "headroom"))
+        # In headroom mode, fall back to strict orientation while the orientation error
+        # is above this angle (limits how far the pad can tilt during fast moves).
+        self.orientation_max_err_deg = float(cfg_robot.get("orientation_max_err_deg", 25.0))
+        self._ori_err_deg = 0.0
+        # "mpc" (default) or "constant_speed" (previous version's law, for comparison)
+        self.velocity_law = str(cfg_mpc.get("velocity_law", "mpc"))
+        self.fixed_orientation = bool(cfg_robot.get("fixed_orientation", True))  # Hold start orientation (+ catch tilt)
         self.goal_timeout = float(cfg_robot.get("goal_timeout", 0.5))  # Stop if no new goal for this long
-        
-        # Fixed orientation: tilt angle in degrees (0 = horizontal, 45 = tilted 45° upward)
-        self.fixed_orientation_tilt_deg = float(cfg_robot.get("fixed_orientation_tilt_deg", 45.0))
-        
-        # Compute fixed orientation quaternion (tilt around Y-axis for upward pitch)
-        tilt_rad = np.radians(self.fixed_orientation_tilt_deg)
-        # Quaternion for rotation around Y-axis: [sin(θ/2)*0, sin(θ/2)*1, sin(θ/2)*0, cos(θ/2)]
-        self.fixed_q_des = np.array([
-            0.0,                      # x
-            np.sin(tilt_rad / 2.0),   # y  
-            0.0,                      # z
-            np.cos(tilt_rad / 2.0)    # w
-        ])
-        
+
+        # Catch tilt: the pad normal is tilted UP by catch_tilt_deg, starting when
+        # time-to-go < tilt_start_T. The tilt is applied relative to the orientation the
+        # EEF had when the node first received a pose (the home pose), so roll is kept.
+        self.catch_tilt_deg = float(cfg_robot.get("catch_tilt_deg", 15.0))
+        self.tilt_start_T = float(cfg_robot.get("tilt_start_T", 0.3))
+        self.q_home = None  # [x, y, z, w], captured from the first eef_pose
+
         if self.fixed_orientation:
-            self.get_logger().info(f"Fixed orientation mode: {self.fixed_orientation_tilt_deg}° upward tilt")
+            self.get_logger().info(
+                f"Fixed orientation mode: hold start pose, tilt {self.catch_tilt_deg}° up when T < {self.tilt_start_T}s")
         elif self.disable_orientation_control:
             self.get_logger().info("Orientation control disabled (may drift)")
         
@@ -170,18 +191,27 @@ class MPCCatchNode(Node):
         # ------------------------------------------------------
         # 3) MPC object (tuned for fast, efficient ball catching)
         # ------------------------------------------------------
+        # In fixed-X mode the MPC plans Y and Z only (X is held by the primary IK task).
+        self.mpc_axes = [1, 2] if self.fixed_eef_x is not None else [0, 1, 2]
+        sel = self.mpc_axes
         self.mpc = CartesianCatchMPC(
-            dt_sim=self.control_dt,
-            N_max=N_max,
+            dt=mpc_dt,
+            N=horizon_N,
             a_max=a_max,
+            v_max=mpc_v_max,
+            w_stage=w_stage,
             w_terminal=w_terminal,
+            w_vel_terminal=w_vel_terminal,
             w_control=w_control,
-            dt_nominal=dt_nominal,
-            min_T=min_T,
-            max_T=max_T,
-            w_pos_base=w_pos_base,
-            w_vel_base=w_vel_base,
+            w_jerk=w_jerk,
+            p_min=None if ws_min is None else np.asarray(ws_min, float)[sel],
+            p_max=None if ws_max is None else np.asarray(ws_max, float)[sel],
+            n_axes=len(sel),
         )
+        self.v_cmd_prev = np.zeros(3)   # last commanded EEF linear velocity
+        self._last_qdot_scale = 1.0
+        self.a_cmd_prev = np.zeros(3)   # last planned acceleration (jerk term)
+        self.last_plan = None
 
         # ------------------------------------------------------
         # 4) States & flags
@@ -200,10 +230,11 @@ class MPCCatchNode(Node):
         self.p_hit = np.zeros(3)
         self.goal_active = False  # whether goal_pose has been received (for publishing control)
         self.last_goal_time = None  # Timestamp of last goal received
-        
-        # Distance/velocity-based stopping conditions
-        self.distance_threshold = 0.05  # stop when within 5 cm
-        self.velocity_threshold = 0.05  # stop when moving slower than 5 cm/s
+        self.t_hit = None           # absolute ball arrival time [s, ROS clock]
+        self.t_hit_from_stamp = False
+
+        # Only used for the status print (the MPC itself does not stop early)
+        self.distance_threshold = 0.05
 
         # Joint state
         self.q = None  # np array (n_joints,)
@@ -343,6 +374,8 @@ class MPCCatchNode(Node):
             msg.orientation.z,
             msg.orientation.w,
         ]
+        if self.q_home is None:
+            self.q_home = self.q_eef.copy()
         self.have_eef_pose = True
 
     def cb_eef_vel(self, msg: Twist):
@@ -355,9 +388,26 @@ class MPCCatchNode(Node):
             msg.pose.position.y,
             msg.pose.position.z,
         ]
+        now = self.get_clock().now()
+        now_s = now.nanoseconds * 1e-9
+        stamp_s = ros_time_to_sec(msg.header.stamp)
+
+        # header.stamp = predicted arrival time (t_hit). Older prediction nodes stamp with
+        # "now"; in that case (stamp not in the future) assume default_T from the first goal.
+        if self.max_T > stamp_s - now_s > 0.02:
+            self.t_hit = stamp_s
+            self.t_hit_from_stamp = True
+        elif not self.goal_active or self.t_hit is None:
+            self.t_hit = now_s + self.default_T
+            self.t_hit_from_stamp = False
+
+        if not self.goal_active:
+            # new ball: reset the command memory
+            self.v_cmd_prev = self.v_eef.copy()
+            self.a_cmd_prev = np.zeros(3)
         self.goal_active = True  # new goal received → enable control
         self.have_goal = True
-        self.last_goal_time = self.get_clock().now()  # Track timestamp
+        self.last_goal_time = now  # Track timestamp
 
     def cb_joint_state(self, msg: JointState):
         """
@@ -490,6 +540,24 @@ class MPCCatchNode(Node):
         q_des = np.array([q_wxyz[1], q_wxyz[2], q_wxyz[3], q_wxyz[0]])
         return q_des
 
+    def compute_catch_orientation(self, T_go: float) -> np.ndarray:
+        """
+        Start (home) orientation, with the pad normal (EEF z-axis) tilted UP by
+        catch_tilt_deg once time-to-go < tilt_start_T. Returns [x, y, z, w].
+        """
+        q0 = self.q_home if self.q_home is not None else self.q_eef
+        if self.catch_tilt_deg == 0.0 or T_go is None or T_go > self.tilt_start_T:
+            return q0.copy()
+        q0_wxyz = np.array([q0[3], q0[0], q0[1], q0[2]])
+        n0 = tq.quat2mat(q0_wxyz)[:, 2]          # pad normal
+        axis = np.cross(n0, np.array([0.0, 0.0, 1.0]))
+        if np.linalg.norm(axis) < 1e-6:
+            return q0.copy()
+        axis /= np.linalg.norm(axis)
+        q_tilt = tq.axangle2quat(axis, np.radians(self.catch_tilt_deg))
+        q_wxyz = tq.qmult(q_tilt, q0_wxyz)       # rotate about a world axis
+        return np.array([q_wxyz[1], q_wxyz[2], q_wxyz[3], q_wxyz[0]])
+
     def compute_angular_velocity(self, q_des: np.ndarray) -> np.ndarray:
         """
         Compute the angular velocity w_cmd needed to rotate the current q_eef to q_des.
@@ -503,8 +571,11 @@ class MPCCatchNode(Node):
 
         q_curr_inv = tq.qconjugate(q_curr_wxyz)
         q_err = tq.qmult(q_des_wxyz, q_curr_inv)
+        if q_err[0] < 0.0:      # take the short way around
+            q_err = -q_err
 
         angle = 2.0 * np.arccos(np.clip(q_err[0], -1.0, 1.0))
+        self._ori_err_deg = float(np.degrees(angle))
         if angle < 1e-4:
             return np.zeros(3)
 
@@ -560,7 +631,7 @@ class MPCCatchNode(Node):
                 self.world_frame,
                 self.eef_frame
             )
-            return eef_pose.translation()
+            return eef_pose.multiply(self.tool_offset)  # tool tip, like Kortex reports
         except Exception as e:
             # Reset context if it got corrupted
             self._reset_drake_context()
@@ -572,8 +643,8 @@ class MPCCatchNode(Node):
         This uses the pydrake library for high-performance computation.
         
         Note: Returns Jacobian for first 7 joints (arm only), ignoring gripper joints.
-        The tool_offset is used to compute Jacobian at the actual tool tip,
-        not just the URDF end_effector_link.
+        It is evaluated at the tool tip (tool_offset, in the end_effector_link frame),
+        the same point Kortex reports as the EEF pose.
         """
         # Set joint positions using proper mapping
         self._set_drake_positions(q)
@@ -584,7 +655,7 @@ class MPCCatchNode(Node):
             self.plant_context,
             with_respect_to=JacobianWrtVariable.kV,
             frame_B=self.eef_frame,
-            p_BoBp_B=np.zeros(3),  # Jacobian at EEF frame origin (ignore tool_offset for now)
+            p_BoBp_B=self.tool_offset,  # Jacobian at the tool tip (where /kinova/eef_pose is)
             frame_A=self.world_frame,
             frame_E=self.world_frame
         )
@@ -605,13 +676,11 @@ class MPCCatchNode(Node):
 
     def compute_qdot_from_twist(self, v_des: np.ndarray, w_cmd: np.ndarray):
         """
-        Task-priority IK with fixed X constraint.
-        
-        If fixed_eef_x is set:
-          - Primary task: X velocity = correction to maintain X = fixed_eef_x
-          - Secondary task: Y, Z, orientation in null-space of X
-        
-        Otherwise: Standard damped least-squares IK.
+        Task-priority IK (recursive null-space projection, damped least squares).
+
+          1. X velocity that keeps the EEF on the catch plane (if fixed_eef_x is set)
+          2. Linear velocity from the MPC (Y, Z)
+          3. Angular velocity (orientation / catch tilt), in the null space of 1-2
         
         IMPORTANT: Drake's spatial velocity Jacobian is ordered as [angular, linear],
         so v6 must be [w_cmd, v_des] to match!
@@ -627,68 +696,73 @@ class MPCCatchNode(Node):
             return None
 
         n_joints = J.shape[1]  # Should be 7 for Kinova arm
+        self._last_qdot_scale = 1.0
         
         if J.shape[0] != 6:
             self.get_logger().error(f"Jacobian must be 6 x n, got {J.shape}.")
             return None
 
-        # --- Task-priority IK for fixed X plane ---
+        # --- Task-priority IK ---
+        # Drake rows: J[0:3] angular, J[3:6] linear (x, y, z).
+        # Priority 1: catch plane (linear X), if fixed_eef_x is set
+        # Priority 2: linear velocity (Y, Z; or X, Y, Z without a fixed plane)
+        # Priority 3: orientation (angular), only in the null space of 1 and 2,
+        #             so tilting the pad never slows down the positioning.
+        tasks = []
         if self.fixed_eef_x is not None:
-            # Extract X row from Jacobian (linear X is row 3 in Drake order: [ang, lin])
-            J_x = J[3:4, :]  # (1, 7) - Jacobian for X velocity only
-            
-            # Primary task: X velocity to correct any drift from fixed_eef_x
             x_error = self.fixed_eef_x - self.p_eef[0]
-            # Use high gain to quickly correct X drift, but zero if already on plane
             if abs(x_error) < 0.002:  # Within 2mm - on the plane
                 vx_correction = 0.0
             else:
-                vx_correction = 50.0 * x_error  # Very high gain for X correction
-                vx_correction = np.clip(vx_correction, -0.5, 0.5)  # Limit correction speed
-            
-            # Compute qdot for primary task (X correction)
-            J_x_pinv = J_x.T @ np.linalg.inv(J_x @ J_x.T + self.lam * np.eye(1))
-            qdot_primary = J_x_pinv.flatten() * vx_correction
-            
-            # Null-space projector: N = I - J_x^+ @ J_x
-            N = np.eye(n_joints) - J_x_pinv @ J_x
-            
-            # Secondary task: Y, Z, and orientation (in null-space of X)
-            # Build secondary task Jacobian (exclude X row)
-            J_secondary = np.vstack([J[0:3, :], J[4:6, :]])  # [ang_x, ang_y, ang_z, lin_y, lin_z]
-            v_secondary = np.array([w_cmd[0], w_cmd[1], w_cmd[2], v_des[1], v_des[2]])
-            
-            if not np.all(np.isfinite(v_secondary)):
-                return None
-            
-            # Solve secondary task in null-space
-            J_sec_N = J_secondary @ N  # Project Jacobian into null-space
-            JJt_sec = J_sec_N @ J_sec_N.T
-            A_sec = JJt_sec + self.lam * np.eye(5)
-            
-            cond_A = np.linalg.cond(A_sec)
-            if cond_A > 1e12:
-                self.get_logger().warn(f"Secondary Jacobian near singular, cond={cond_A:.2e}")
-                # Fall back to just primary task
-                qdot = qdot_primary
-            else:
-                qdot_secondary = N @ J_sec_N.T @ np.linalg.solve(A_sec, v_secondary)
-                qdot = qdot_primary + qdot_secondary
+                vx_correction = float(np.clip(50.0 * x_error, -0.5, 0.5))
+            tasks.append((J[3:4, :], np.array([vx_correction])))
+            tasks.append((J[4:6, :], v_des[1:3].reshape(2)))
         else:
-            # --- Standard damped least-squares (no X constraint) ---
-            v6 = np.concatenate([w_cmd.reshape(3,), v_des.reshape(3,)], axis=0)
-            if not np.all(np.isfinite(v6)):
+            tasks.append((J[3:6, :], v_des.reshape(3)))
+        tasks.append((J[0:3, :], w_cmd.reshape(3)))
+
+        qdot = np.zeros(n_joints)
+        N = np.eye(n_joints)
+        lim = self.qdot_limits[:n_joints]
+        n_pos_levels = len(tasks) - 1
+        for level, (Ji, vi) in enumerate(tasks):
+            if not np.all(np.isfinite(vi)):
                 return None
+            JN = Ji @ N
+            A = JN @ JN.T + self.lam * np.eye(Ji.shape[0])
+            if np.linalg.cond(A) > 1e12:
+                self.get_logger().warn(f"IK level {level} near singular; skipping it")
+                continue
+            JN_pinv = JN.T @ np.linalg.inv(A)        # damped pseudo-inverse
+            dq = JN_pinv @ (vi - Ji @ qdot)
 
-            JJt = J @ J.T
-            A = JJt + self.lam * np.eye(6)
-
-            cond_A = np.linalg.cond(A)
-            if cond_A > 1e12:
-                self.get_logger().warn(f"Jacobian near singular, cond={cond_A:.2e}")
-                return None
-
-            qdot = J.T @ np.linalg.solve(A, v6)
+            headroom = (self.orientation_mode == "headroom"
+                        and self._ori_err_deg < self.orientation_max_err_deg)
+            if level == n_pos_levels and headroom:
+                # Orientation only uses the joint-speed headroom left by the position
+                # tasks: qdot + alpha*dq within limits, alpha in [0, 1]. Holding the
+                # orientation exactly makes the wrist the bottleneck (tool speed ~0.5 m/s
+                # instead of ~1.5-2 m/s at the home pose).
+                alpha = 1.0
+                for j in range(n_joints):
+                    if abs(dq[j]) < 1e-12:
+                        continue
+                    room = (lim[j] - qdot[j]) if dq[j] > 0 else (-lim[j] - qdot[j])
+                    alpha = min(alpha, max(0.0, room / dq[j]))
+                dq = alpha * dq
+            elif level == n_pos_levels - 1 and headroom:
+                # Position tasks done: make them feasible first (uniform scaling keeps
+                # the Cartesian direction), so orientation can use what is left.
+                q_tmp = qdot + dq
+                ratio = np.max(np.abs(q_tmp) / lim)
+                if ratio > 1.0:
+                    q_tmp = q_tmp / ratio
+                    self._last_qdot_scale = 1.0 / ratio
+                qdot = q_tmp
+                N = N - JN_pinv @ JN
+                continue
+            qdot = qdot + dq
+            N = N - JN_pinv @ JN
         
         # Ensure output matches joint_state size (should be 7)
         n_actual = len(self.q)
@@ -698,6 +772,24 @@ class MPCCatchNode(Node):
             return qdot_out
         
         return qdot[:n_actual]
+
+    # ==================== Helpers ====================
+
+    def _publish_stop(self):
+        if self.q is not None:
+            zero_msg = Float64MultiArray()
+            zero_msg.data = [0.0] * len(self.joint_names)
+            self.pub_joint_cmd.publish(zero_msg)
+        if self.publish_cartesian_twist:
+            self.pub_eef_cmd.publish(Twist())
+
+    def _reset_goal(self):
+        self.goal_active = False
+        self.have_goal = False
+        self.p_hit = np.zeros(3)
+        self.t_hit = None
+        self.v_cmd_prev = np.zeros(3)
+        self.a_cmd_prev = np.zeros(3)
 
     # ==================== Main control loop ====================
 
@@ -712,101 +804,72 @@ class MPCCatchNode(Node):
             if time_since_goal > self.goal_timeout:
                 # Goal is stale - ball probably caught/missed
                 if self.goal_active:
-                    # Send one stop command
-                    if self.q is not None:
-                        zero_msg = Float64MultiArray()
-                        zero_msg.data = [0.0] * len(self.joint_names)
-                        self.pub_joint_cmd.publish(zero_msg)
-                    
+                    self._publish_stop()
                     self.get_logger().info(
                         f"[CTRL] Goal timeout ({time_since_goal:.2f}s > {self.goal_timeout}s) → STOP, waiting for next ball"
                     )
-                    
-                    # Reset state
-                    self.goal_active = False
-                    self.have_goal = False
-                    self.p_hit = np.zeros(3)
+                    self._reset_goal()
                 return  # Don't control with stale goal
 
-        # --- Distance/speed-based stop check ---
-        # If X is fixed, only compute distance in Y-Z plane
+        now_s = self.get_clock().now().nanoseconds * 1e-9
+        T_go = None if self.t_hit is None else self.t_hit - now_s
+
+        # --- Catch finished: hold briefly after the predicted arrival, then stop ---
+        if T_go is not None and T_go < -self.hold_after_hit:
+            if self.goal_active:
+                self._publish_stop()
+                self.get_logger().info(
+                    f"[CTRL] {self.hold_after_hit:.2f}s after t_hit → STOP, waiting for next ball")
+                self._reset_goal()
+            return
+
+        # --- 1) MPC: plan accelerations over the horizon (time-to-go aware) ---
+        sel = self.mpc_axes
+        # Initial condition. The robot follows our velocity command with some lag, so the
+        # last command is a better guess of the velocity it is about to have than the
+        # (delayed) measurement. p0 is pushed forward by latency_comp.
+        v0 = self.v0_cmd_blend * self.v_cmd_prev + (1.0 - self.v0_cmd_blend) * self.v_eef
+        p0 = self.p_eef + v0 * self.latency_comp
+        T_plan = None if T_go is None else max(T_go - self.latency_comp, 0.0)
+
+        plan = self.mpc.plan(
+            p0=p0[sel], v0=v0[sel], p_goal=self.p_hit[sel],
+            T_go=T_plan, a_prev=self.a_cmd_prev[sel],
+        )
+        self.last_plan = plan
+
+        # --- 2) Commanded linear velocity = planned velocity one MPC step ahead ---
+        v_des = np.zeros(3)
+        v_des[sel] = plan["v"][1]
+        a_cmd = np.zeros(3)
+        a_cmd[sel] = plan["a"][0]
+        if self.velocity_law == "constant_speed":
+            # Legacy law (previous version), kept for comparison: full speed toward the
+            # goal, linear slow-down in the last 5 cm.
+            err = self.p_hit - self.p_eef
+            if self.fixed_eef_x is not None:
+                err[0] = 0.0
+            en = np.linalg.norm(err)
+            speed = self.v_max if en >= 0.05 else max(self.v_max * en / 0.05, 0.1)
+            v_des = np.zeros(3) if en < 1e-6 else err / en * speed
+            a_cmd = np.zeros(3)
+        v_norm = np.linalg.norm(v_des)
+        if v_norm > self.v_max:
+            v_des *= self.v_max / v_norm
+        # (X velocity in fixed-X mode is produced by the primary IK task.)
+
+        # Distance used for logging only
         if self.fixed_eef_x is not None:
-            # Distance in Y-Z plane only (X is constrained to fixed plane)
-            yz_error = self.p_hit[1:3] - self.p_eef[1:3]
-            dist_to_target = np.linalg.norm(yz_error)
+            dist_to_target = np.linalg.norm(self.p_hit[1:3] - self.p_eef[1:3])
         else:
             dist_to_target = np.linalg.norm(self.p_hit - self.p_eef)
-        vel_magnitude = np.linalg.norm(self.v_eef)
-        
-        # Stop once close enough to the target
-        if dist_to_target < self.distance_threshold:
-            # Only publish stop command ONCE when transitioning to goal_reached
-            if self.goal_active:
-                if self.q is not None:
-                    zero_msg = Float64MultiArray()
-                    zero_msg.data = [0.0] * len(self.joint_names)
-                    self.pub_joint_cmd.publish(zero_msg)
-
-                if self.publish_cartesian_twist:
-                    stop = Twist()
-                    self.pub_eef_cmd.publish(stop)
-
-                if self.debug:
-                    self.get_logger().info(
-                        f"[CTRL] Goal reached! d={dist_to_target:.4f}m → STOP, waiting for next goal"
-                    )
-                
-                # Reset state - ready for next goal
-                self.goal_active = False
-                self.have_goal = False  # Reset to waiting state
-                self.p_hit = np.zeros(3)  # Clear old goal
-            return  # Don't keep publishing after goal reached
-
-        # --- 1) Compute desired velocity using CONSTANT SPEED (not proportional) ---
-        # Move at v_max toward goal, only slow down when very close
-        
-        p_goal = self.p_hit.copy()
-        pos_error = p_goal - self.p_eef
-        
-        # If X is fixed, only consider Y-Z error for direction
-        if self.fixed_eef_x is not None:
-            pos_error[0] = 0.0  # X handled by null-space IK
-        
-        error_norm = np.linalg.norm(pos_error)
-        
-        if error_norm < 1e-6:
-            v_des = np.zeros(3)
-        else:
-            # Direction to goal (unit vector)
-            direction = pos_error / error_norm
-            
-            # CONSTANT SPEED: always move at v_max
-            # Only slow down in final 5cm to avoid overshoot
-            slowdown_dist = 0.05  # 5cm
-            if error_norm < slowdown_dist:
-                # Linear slowdown in final approach
-                speed = self.v_max * (error_norm / slowdown_dist)
-                speed = max(speed, 0.1)  # Minimum 10 cm/s
-            else:
-                speed = self.v_max  # Full speed
-            
-            v_des = direction * speed
-        
-        # MPC feedforward (optional, small contribution for smoothness)
-        a_cmd, _ = self.mpc.solve(
-            p_hit=p_goal,
-            p_eef=self.p_eef,
-            v_eef=self.v_eef,
-            p_ref=None,
-        )
-        v_des = v_des + 0.05 * a_cmd * self.control_dt
 
         # --- 3) Desired orientation control ---
         if self.disable_orientation_control:
             w_cmd = np.zeros(3)  # No orientation control → faster, but orientation may drift
         elif self.fixed_orientation:
-            # Maintain fixed orientation (tilted upward by fixed_orientation_tilt_deg)
-            w_cmd = self.compute_angular_velocity(self.fixed_q_des)
+            # Hold the start orientation; tilt the pad up shortly before the catch
+            w_cmd = self.compute_angular_velocity(self.compute_catch_orientation(T_go))
         else:
             # Dynamic orientation - face toward the ball
             q_des = self.compute_desired_orientation()
@@ -824,6 +887,7 @@ class MPCCatchNode(Node):
             if max_ratio > 1.0:
                 # Scale all joints uniformly to preserve Cartesian direction
                 qdot_cmd = qdot_cmd / max_ratio
+                self._last_qdot_scale *= 1.0 / max_ratio
 
         # Debug print with predicted EEF pose
         if self.debug:
@@ -864,6 +928,10 @@ class MPCCatchNode(Node):
             msg = Float64MultiArray()
             msg.data = qdot_cmd.tolist()
             self.pub_joint_cmd.publish(msg)
+            # Remember what we asked for (initial condition of the next MPC solve).
+            # If joint limits scaled the command, the scaled Cartesian velocity is kept.
+            self.v_cmd_prev = v_des * self._last_qdot_scale
+            self.a_cmd_prev = a_cmd
 
         # Optional: Publish EEF Twist for logging/debugging
         if self.publish_cartesian_twist:
