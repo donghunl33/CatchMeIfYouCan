@@ -276,7 +276,14 @@ class BallPredictionNode(Node):
             return
         
         goal_msg = PoseStamped()
+        # header.stamp = predicted arrival time t_hit (absolute, camera clock), so the
+        # MPC knows its time-to-go. Falls back to "now" if the fit is unavailable.
         goal_msg.header.stamp = self.get_clock().now().to_msg()
+        if self.fit_coeffs is not None and prediction.get('t') is not None:
+            t_abs = float(self.fit_coeffs['t0']) + float(prediction['t'])
+            if t_abs > 0.0:
+                goal_msg.header.stamp.sec = int(t_abs)
+                goal_msg.header.stamp.nanosec = int(round((t_abs - int(t_abs)) * 1e9)) % 1000000000
         goal_msg.header.frame_id = "base_link"
         
         # Use robot frame coordinates (X fixed to EEF init position)
